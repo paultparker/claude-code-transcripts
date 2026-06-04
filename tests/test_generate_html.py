@@ -1,6 +1,7 @@
 """Tests for HTML generation from Claude Code session JSON."""
 
 import json
+import re
 import tempfile
 from pathlib import Path
 
@@ -116,6 +117,46 @@ class TestGenerateHtml:
         assert "0 prompts" not in index_html
         # The page file should exist
         assert (output_dir / "page-001.html").exists()
+
+    def test_meta_messages_collapsed_and_not_prompts(self, tmp_path):
+        """Injected blobs flagged isMeta (skill bodies, /loop definition,
+        @-included file contents) must render collapsed-by-default and must
+        not be treated as user prompts polluting the index.
+        """
+        body = "# /loop — schedule a recurring prompt\\n\\nBIG_INJECTED_DEFINITION_BODY"
+        jsonl_file = tmp_path / "session.jsonl"
+        jsonl_file.write_text(
+            '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"run the loop please"}]}}\n'
+            '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Skill","input":{"skill":"loop"}}]}}\n'
+            '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Launching skill: loop"}]}}\n'
+            '{"type":"user","isMeta":true,"message":{"role":"user","content":[{"type":"text","text":"'
+            + body
+            + '"}]}}\n'
+            '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Running the loop now."}]}}\n'
+        )
+
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+        generate_html(jsonl_file, output_dir)
+
+        index_html = (output_dir / "index.html").read_text(encoding="utf-8")
+        page_html = (output_dir / "page-001.html").read_text(encoding="utf-8")
+
+        # Only the real prompt counts; the injected /loop body is not a prompt
+        assert "1 prompts" in index_html or "1 prompt" in index_html
+        # The injected body must not leak into the index
+        assert "BIG_INJECTED_DEFINITION_BODY" not in index_html
+
+        # On the page the meta body is wrapped in a collapsed <details>
+        match = re.search(r"<details class=\"included-file\"[^>]*>", page_html)
+        assert (
+            match is not None
+        ), "meta content should be wrapped in details.included-file"
+        # Collapsed by default => no `open` attribute on the <details>
+        assert "open" not in match.group(0)
+        # The body is still present (inside the collapsed block) and labelled
+        assert "BIG_INJECTED_DEFINITION_BODY" in page_html
+        assert "/loop" in page_html
 
 
 class TestRenderFunctions:

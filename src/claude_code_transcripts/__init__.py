@@ -492,6 +492,12 @@ def _parse_jsonl_file(filepath):
                 if obj.get("isCompactSummary"):
                     entry["isCompactSummary"] = True
 
+                # Preserve isMeta (Claude Code flags injected context blobs -
+                # skill bodies, /command definitions, @-included file contents -
+                # with isMeta:true) so they can be rendered collapsed.
+                if obj.get("isMeta"):
+                    entry["isMeta"] = True
+
                 loglines.append(entry)
             except json.JSONDecodeError:
                 continue
@@ -876,6 +882,11 @@ def analyze_conversation(messages):
         except json.JSONDecodeError:
             continue
 
+        # Injected context blobs are collapsed in the transcript and must not
+        # contribute to index stats or long-text previews.
+        if message_data.get("_isMeta"):
+            continue
+
         content = message_data.get("content", [])
         if not isinstance(content, list):
             continue
@@ -946,6 +957,53 @@ def is_tool_result_message(message_data):
     )
 
 
+def meta_summary_label(text):
+    """Derive a short summary label for an injected (isMeta) content blob.
+
+    These blobs are skill bodies, slash-command definitions, or @-included
+    file contents that Claude Code splices into the transcript. The label
+    goes in the <summary> of the collapsed block so the reader knows what
+    is hidden without expanding it.
+    """
+    text = (text or "").lstrip()
+    if not text:
+        return "Included context"
+    # Slash-command definition, e.g. "# /loop ..." or "/loop ..."
+    match = re.match(r"#*\s*(/[\w:-]+)", text)
+    if match:
+        return f"{match.group(1)} definition"
+    head = "\n".join(text.splitlines()[:8])
+    # Skill body that opens with "Base directory for this skill: .../skills/<name>/..."
+    match = re.search(r"/skills/([\w.-]+)", head)
+    if match:
+        return f"Skill: {match.group(1)}"
+    # Skill body with YAML frontmatter: "name: skill-name" in the first lines
+    match = re.search(r"^name:\s*([\w./:-]+)", head, re.MULTILINE)
+    if match:
+        return f"Skill: {match.group(1)}"
+    # Fall back to the first non-empty line (stripped of markdown heading marks)
+    for line in text.splitlines():
+        line = line.strip().lstrip("#").strip()
+        if line:
+            return f"Included context: {line[:80]}"
+    return "Included context"
+
+
+def render_meta_message(message_data):
+    """Render an injected (isMeta) blob as a collapsed-by-default <details>."""
+    content_html = render_user_message_content(message_data)
+    if not content_html.strip():
+        return ""
+    label = meta_summary_label(
+        extract_text_from_content(message_data.get("content", ""))
+    )
+    return (
+        '<details class="included-file"><summary>'
+        f'<span class="included-file-icon">\U0001F4CE</span>{html.escape(label)}'
+        f'</summary><div class="included-file-content">{content_html}</div></details>'
+    )
+
+
 def render_message(log_type, message_json, timestamp):
     if not message_json:
         return ""
@@ -953,6 +1011,10 @@ def render_message(log_type, message_json, timestamp):
         message_data = json.loads(message_json)
     except json.JSONDecodeError:
         return ""
+    # Injected context (skill bodies, /command definitions, @-included files)
+    # is collapsed by default so it doesn't dominate the transcript.
+    if message_data.get("_isMeta"):
+        return render_meta_message(message_data)
     if log_type == "user":
         content_html = render_user_message_content(message_data)
         # Check if this is a tool result message
@@ -1067,6 +1129,15 @@ details.continuation { margin-bottom: 16px; }
 details.continuation summary { cursor: pointer; padding: 12px 16px; background: var(--user-bg); border-left: 4px solid var(--user-border); border-radius: 12px; font-weight: 500; color: var(--text-muted); }
 details.continuation summary:hover { background: rgba(25, 118, 210, 0.15); }
 details.continuation[open] summary { border-radius: 12px 12px 0 0; margin-bottom: 0; }
+details.included-file { margin: 10px 0; }
+details.included-file summary { cursor: pointer; padding: 8px 14px; background: var(--tool-result-bg); border: 1px dashed var(--user-border); border-radius: 8px; font-weight: 500; font-size: 0.9rem; color: var(--text-muted); list-style: none; display: flex; align-items: center; gap: 8px; }
+details.included-file summary::-webkit-details-marker { display: none; }
+details.included-file summary::before { content: "\\25B8"; color: var(--text-muted); font-size: 0.8em; }
+details.included-file[open] summary::before { content: "\\25BE"; }
+details.included-file summary:hover { background: rgba(0,0,0,0.06); }
+details.included-file[open] summary { border-radius: 8px 8px 0 0; border-bottom: none; }
+.included-file-icon { opacity: 0.7; }
+.included-file-content { padding: 12px 14px; border: 1px dashed var(--user-border); border-top: none; border-radius: 0 0 8px 8px; }
 .index-item { margin-bottom: 16px; border-radius: 12px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.1); background: var(--user-bg); border-left: 4px solid var(--user-border); }
 .index-item a { display: block; text-decoration: none; color: inherit; }
 .index-item a:hover { background: rgba(25, 118, 210, 0.1); }
@@ -1324,14 +1395,20 @@ def generate_html(json_path, output_dir, github_repo=None):
         log_type = entry.get("type")
         timestamp = entry.get("timestamp", "")
         is_compact_summary = entry.get("isCompactSummary", False)
+        is_meta = entry.get("isMeta", False)
         message_data = entry.get("message", {})
         if not message_data:
             continue
+        # Tag injected context blobs so render_message collapses them. They are
+        # part of the surrounding turn, not standalone prompts, so they never
+        # start a new conversation (which would pollute the index).
+        if is_meta:
+            message_data = {**message_data, "_isMeta": True}
         # Convert message dict to JSON string for compatibility with existing render functions
         message_json = json.dumps(message_data)
         is_user_prompt = False
         user_text = None
-        if log_type == "user":
+        if log_type == "user" and not is_meta:
             content = message_data.get("content", "")
             text = extract_text_from_content(content)
             if text:
@@ -1798,14 +1875,20 @@ def generate_html_from_session_data(session_data, output_dir, github_repo=None):
         log_type = entry.get("type")
         timestamp = entry.get("timestamp", "")
         is_compact_summary = entry.get("isCompactSummary", False)
+        is_meta = entry.get("isMeta", False)
         message_data = entry.get("message", {})
         if not message_data:
             continue
+        # Tag injected context blobs so render_message collapses them. They are
+        # part of the surrounding turn, not standalone prompts, so they never
+        # start a new conversation (which would pollute the index).
+        if is_meta:
+            message_data = {**message_data, "_isMeta": True}
         # Convert message dict to JSON string for compatibility with existing render functions
         message_json = json.dumps(message_data)
         is_user_prompt = False
         user_text = None
-        if log_type == "user":
+        if log_type == "user" and not is_meta:
             content = message_data.get("content", "")
             text = extract_text_from_content(content)
             if text:
